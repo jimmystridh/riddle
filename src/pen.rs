@@ -1,18 +1,12 @@
 //! Raw evdev pen input: the full digitizer, bypassing Qt's filtered view.
-//! Gives us 0-4096 pressure, tilt, hover, and the eraser tip (BTN_TOOL_RUBBER),
-//! at the hardware event rate.
-//!
-//! The device is grabbed (EVIOCGRAB) while the diary is open so xochitl
-//! doesn't also react to the pen; released automatically on close/exit.
+//! Gives us normalized pressure, hover, and the eraser tip at the hardware
+//! event rate.
 
 use std::io;
-use std::os::fd::RawFd;
 
-use crate::fb::{SCREEN_H, SCREEN_W};
+use crate::device::{PenOrientation, Profile};
+use crate::evdev::{self, AxisInfo, InputEvent, Role};
 
-// Digitizer axis ranges on the Paper Pro ("Elan marker input").
-const DIGI_MAX_X: i32 = 11180;
-const DIGI_MAX_Y: i32 = 15340;
 pub const MAX_PRESSURE: i32 = 4096;
 
 const EV_SYN: u16 = 0;
@@ -26,8 +20,6 @@ const BTN_TOOL_PEN: u16 = 320;
 const BTN_TOOL_RUBBER: u16 = 321;
 const BTN_TOUCH: u16 = 330;
 
-const EVIOCGRAB: libc::c_ulong = 0x40044590;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
     Pen,
@@ -36,156 +28,230 @@ pub enum Tool {
 
 #[derive(Debug, Clone, Copy)]
 pub struct PenSample {
-    /// Screen coordinates.
     pub x: i32,
     pub y: i32,
-    /// 0..4096
+    /// Normalized to 0..=4096 on every supported digitizer.
     pub pressure: i32,
     pub tool: Tool,
     pub touching: bool,
-    /// True from tool-in-range until the pen leaves the digitizer.
-    pub proximity: bool,
 }
 
 pub struct PenDevice {
-    fd: RawFd,
-    // Accumulated state between SYN_REPORTs.
-    raw_x: i32,
-    raw_y: i32,
-    pressure: i32,
-    tool: Tool,
-    touching: bool,
-    pen_in_range: bool,
-    rubber_in_range: bool,
-    proximity: bool,
-    dirty: bool,
+    device: evdev::Device,
+    state: PenState,
 }
 
 impl PenDevice {
-    /// Find and grab the marker input device.
-    pub fn open() -> io::Result<Self> {
-        let path = find_marker_device()?;
-        let cpath = std::ffi::CString::new(path.clone()).unwrap();
-        let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let grab = unsafe { libc::ioctl(fd, EVIOCGRAB, 1i32) };
-        if grab != 0 {
-            eprintln!(
-                "riddle: warning: EVIOCGRAB failed ({}) — xochitl will also see the pen",
-                io::Error::last_os_error()
-            );
-        }
-        eprintln!("riddle: pen device {path} opened (grabbed: {})", grab == 0);
+    pub fn open(profile: Profile) -> io::Result<Self> {
+        let (device, (x_axis, y_axis, pressure_axis)) =
+            evdev::Device::open_matching(Role::Pen, |fd| {
+                Ok((
+                    evdev::axis_info(fd, ABS_X)?,
+                    evdev::axis_info(fd, ABS_Y)?,
+                    evdev::axis_info(fd, ABS_PRESSURE)?,
+                ))
+            })?;
+        let transform = PenTransform::new(profile, x_axis, y_axis);
+        eprintln!(
+            "riddle: pen {} ({}) axes x={}..{} y={}..{} pressure={}..{} transform={} (grabbed: {})",
+            device.path(),
+            device.name(),
+            x_axis.minimum,
+            x_axis.maximum,
+            y_axis.minimum,
+            y_axis.maximum,
+            pressure_axis.minimum,
+            pressure_axis.maximum,
+            profile.pen_orientation().name(),
+            device.grabbed(),
+        );
         Ok(Self {
-            fd,
-            raw_x: 0,
-            raw_y: 0,
-            pressure: 0,
-            tool: Tool::Pen,
-            touching: false,
-            pen_in_range: false,
-            rubber_in_range: false,
-            proximity: false,
-            dirty: false,
+            state: PenState::new(transform, pressure_axis),
+            device,
         })
     }
 
-    pub fn raw_fd(&self) -> RawFd {
-        self.fd
-    }
-
-    /// Drain all pending events; returns one sample per SYN_REPORT frame
-    /// that changed state.
     pub fn drain(&mut self) -> Vec<PenSample> {
-        let mut out = Vec::new();
-        // input_event on 64-bit: struct timeval (16) + type u16 + code u16 + value i32.
-        let mut buf = [0u8; 24 * 64];
-        loop {
-            let n =
-                unsafe { libc::read(self.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-            if n <= 0 {
-                break;
+        let events = match self.device.drain() {
+            Ok(events) => events,
+            Err(error) => {
+                eprintln!("riddle: pen input read failed: {error}");
+                return Vec::new();
             }
-            for chunk in buf[..n as usize].chunks_exact(24) {
-                let etype = u16::from_le_bytes(chunk[16..18].try_into().unwrap());
-                let code = u16::from_le_bytes(chunk[18..20].try_into().unwrap());
-                let value = i32::from_le_bytes(chunk[20..24].try_into().unwrap());
-                match (etype, code) {
-                    (EV_ABS, ABS_X) => {
-                        self.raw_x = value;
-                        self.dirty = true;
-                    }
-                    (EV_ABS, ABS_Y) => {
-                        self.raw_y = value;
-                        self.dirty = true;
-                    }
-                    (EV_ABS, ABS_PRESSURE) => {
-                        self.pressure = value;
-                        self.dirty = true;
-                    }
-                    (EV_KEY, BTN_TOOL_PEN) => {
-                        self.pen_in_range = value == 1;
-                        if self.pen_in_range {
-                            self.tool = Tool::Pen;
-                        }
-                        self.proximity = self.pen_in_range || self.rubber_in_range;
-                        self.dirty = true;
-                    }
-                    (EV_KEY, BTN_TOOL_RUBBER) => {
-                        self.rubber_in_range = value == 1;
-                        if self.rubber_in_range {
-                            self.tool = Tool::Eraser;
-                        }
-                        self.proximity = self.pen_in_range || self.rubber_in_range;
-                        self.dirty = true;
-                    }
-                    (EV_KEY, BTN_TOUCH) => {
-                        self.touching = value == 1;
-                        self.dirty = true;
-                    }
-                    (EV_SYN, SYN_REPORT) => {
-                        if self.dirty {
-                            self.dirty = false;
-                            out.push(PenSample {
-                                x: self.raw_x * (SCREEN_W as i32 - 1) / DIGI_MAX_X,
-                                y: self.raw_y * (SCREEN_H as i32 - 1) / DIGI_MAX_Y,
-                                pressure: self.pressure,
-                                tool: self.tool,
-                                touching: self.touching,
-                                proximity: self.proximity,
-                            });
-                        }
-                    }
-                    _ => {}
-                }
-            }
+        };
+        let mut output = Vec::new();
+        for event in events {
+            self.state.handle(event, &mut output);
         }
-        out
+        output
     }
 }
 
-impl Drop for PenDevice {
-    fn drop(&mut self) {
-        unsafe {
-            libc::ioctl(self.fd, EVIOCGRAB, 0i32);
-            libc::close(self.fd);
+#[derive(Clone, Copy)]
+struct PenTransform {
+    screen_width: i32,
+    screen_height: i32,
+    orientation: PenOrientation,
+    x_axis: AxisInfo,
+    y_axis: AxisInfo,
+}
+
+impl PenTransform {
+    fn new(profile: Profile, x_axis: AxisInfo, y_axis: AxisInfo) -> Self {
+        let screen = profile.screen();
+        let (screen_width, screen_height) = (screen.w, screen.h);
+        Self {
+            screen_width: screen_width as i32,
+            screen_height: screen_height as i32,
+            orientation: profile.pen_orientation(),
+            x_axis,
+            y_axis,
+        }
+    }
+
+    fn map(self, raw_x: i32, raw_y: i32) -> (i32, i32) {
+        match self.orientation {
+            PenOrientation::Direct => (
+                map_axis(raw_x, self.x_axis, self.screen_width, false),
+                map_axis(raw_y, self.y_axis, self.screen_height, false),
+            ),
+            PenOrientation::Rotate270 => (
+                map_axis(raw_y, self.y_axis, self.screen_width, false),
+                map_axis(raw_x, self.x_axis, self.screen_height, true),
+            ),
         }
     }
 }
 
-fn find_marker_device() -> io::Result<String> {
-    for i in 0..8 {
-        let name_path = format!("/sys/class/input/event{i}/device/name");
-        if let Ok(name) = std::fs::read_to_string(&name_path) {
-            if name.to_lowercase().contains("marker") {
-                return Ok(format!("/dev/input/event{i}"));
-            }
+struct PenState {
+    transform: PenTransform,
+    pressure_axis: AxisInfo,
+    raw_x: i32,
+    raw_y: i32,
+    raw_pressure: i32,
+    tool: Tool,
+    touching: bool,
+    dirty: bool,
+}
+
+impl PenState {
+    fn new(transform: PenTransform, pressure_axis: AxisInfo) -> Self {
+        Self {
+            transform,
+            pressure_axis,
+            raw_x: transform.x_axis.value,
+            raw_y: transform.y_axis.value,
+            raw_pressure: pressure_axis.value,
+            tool: Tool::Pen,
+            touching: false,
+            dirty: false,
         }
     }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "no marker input device found",
-    ))
+
+    fn handle(&mut self, event: InputEvent, output: &mut Vec<PenSample>) {
+        match (event.event_type, event.code) {
+            (EV_ABS, ABS_X) => {
+                self.raw_x = event.value;
+                self.dirty = true;
+            }
+            (EV_ABS, ABS_Y) => {
+                self.raw_y = event.value;
+                self.dirty = true;
+            }
+            (EV_ABS, ABS_PRESSURE) => {
+                self.raw_pressure = event.value;
+                self.dirty = true;
+            }
+            (EV_KEY, BTN_TOOL_PEN) if event.value == 1 => {
+                self.tool = Tool::Pen;
+                self.dirty = true;
+            }
+            (EV_KEY, BTN_TOOL_RUBBER) if event.value == 1 => {
+                self.tool = Tool::Eraser;
+                self.dirty = true;
+            }
+            (EV_KEY, BTN_TOUCH) => {
+                self.touching = event.value == 1;
+                self.dirty = true;
+            }
+            (EV_SYN, SYN_REPORT) if self.dirty => {
+                self.dirty = false;
+                let (x, y) = self.transform.map(self.raw_x, self.raw_y);
+                output.push(PenSample {
+                    x,
+                    y,
+                    pressure: normalize_pressure(self.raw_pressure, self.pressure_axis),
+                    tool: self.tool,
+                    touching: self.touching,
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+fn map_axis(value: i32, axis: AxisInfo, extent: i32, invert: bool) -> i32 {
+    let mut offset = i64::from(axis.clamp(value)) - i64::from(axis.minimum);
+    if invert {
+        offset = axis.span() - offset;
+    }
+    (offset * i64::from(extent - 1) / axis.span()) as i32
+}
+
+fn normalize_pressure(value: i32, axis: AxisInfo) -> i32 {
+    let offset = i64::from(axis.clamp(value)) - i64::from(axis.minimum);
+    (offset * i64::from(MAX_PRESSURE) / axis.span()) as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn axis(minimum: i32, maximum: i32) -> AxisInfo {
+        AxisInfo {
+            value: minimum,
+            minimum,
+            maximum,
+        }
+    }
+
+    #[test]
+    fn maps_paper_pro_pen_directly() {
+        let transform = PenTransform::new(Profile::PAPER_PRO, axis(0, 11180), axis(0, 15340));
+        assert_eq!(transform.map(0, 0), (0, 0));
+        assert_eq!(transform.map(11180, 15340), (1619, 2159));
+        assert_eq!(transform.map(-1, 20000), (0, 2159));
+    }
+
+    #[test]
+    fn maps_rm2_pen_with_rotate_270_transform() {
+        let transform = PenTransform::new(Profile::REMARKABLE_2, axis(0, 20966), axis(0, 15725));
+        assert_eq!(transform.map(0, 0), (0, 1871));
+        assert_eq!(transform.map(20966, 15725), (1403, 0));
+        assert_eq!(transform.map(0, 15725), (1403, 1871));
+        assert_eq!(transform.map(20966, 0), (0, 0));
+    }
+
+    #[test]
+    fn emits_normalized_rm2_sample_on_syn_report() {
+        let transform = PenTransform::new(Profile::REMARKABLE_2, axis(0, 20966), axis(0, 15725));
+        let mut state = PenState::new(transform, axis(0, 4095));
+        let mut output = Vec::new();
+        for event in [
+            InputEvent::new(EV_ABS, ABS_X, 20966),
+            InputEvent::new(EV_ABS, ABS_Y, 15725),
+            InputEvent::new(EV_ABS, ABS_PRESSURE, 4095),
+            InputEvent::new(EV_KEY, BTN_TOOL_RUBBER, 1),
+            InputEvent::new(EV_KEY, BTN_TOUCH, 1),
+            InputEvent::new(EV_SYN, SYN_REPORT, 0),
+        ] {
+            state.handle(event, &mut output);
+        }
+        assert_eq!(output.len(), 1);
+        let sample = output[0];
+        assert_eq!((sample.x, sample.y), (1403, 0));
+        assert_eq!(sample.pressure, MAX_PRESSURE);
+        assert_eq!(sample.tool, Tool::Eraser);
+        assert!(sample.touching);
+    }
 }

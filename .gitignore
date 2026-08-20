@@ -3,4 +3,5 @@
 *.log
 
 # Never commit a real API key.
+/.env
 /oracle.env

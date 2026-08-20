@@ -1,23 +1,12 @@
-#!/bin/bash
-# Launch the diary in full-takeover mode: stop xochitl, run riddle against the
-# vendor e-ink engine (instant ink), ALWAYS restore xochitl on exit.
-#
-# Exit the diary: power button, 5-finger tap, or SIGTERM. Escape hatch if
-# anything wedges: ssh rm 'systemctl start xochitl'.
-
-restore() {
-    rm -f /tmp/epframebuffer.lock
-    systemctl start xochitl
-}
-# Under the Remagic Home session host (REMAGIC_SESSION=1), xochitl is already
-# stopped and the session owns its restore — skip our own stop/restart.
-if [ -z "${REMAGIC_SESSION:-}" ]; then
-    trap restore EXIT INT TERM
+#!/bin/sh
+# Configure and launch the diary. A Remagic session already owns the panel;
+# every other launch delegates panel ownership to Quill's native supervisor.
+HERE=$(CDPATH='' cd -P "$(dirname "$0")" 2>/dev/null && pwd)
+if [ -z "$HERE" ]; then
+    echo "riddle-takeover: cannot resolve the bundle directory" >&2
+    exit 127
 fi
-
-# Resolve our own install directory so the bundle works wherever it lives
-# (e.g. /home/root/xovi/exthome/appload/riddle/ when installed via AppLoad).
-HERE=$(cd "$(dirname "$0")" && pwd)
+REMAGIC_OWNS_PANEL=${REMAGIC_SESSION:-}
 
 # Oracle config: put your API key in oracle.env next to this script, e.g.
 #   RIDDLE_OPENAI_KEY=sk-...
@@ -25,20 +14,26 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 #   RIDDLE_OPENAI_MODEL=gpt-4o-mini                  # optional
 # Without it, riddle falls back to the pi backend (if pi is installed).
 if [ -f "$HERE/oracle.env" ]; then
-    set -a; . "$HERE/oracle.env"; set +a
+    set -a
+    # shellcheck source=/dev/null
+    . "$HERE/oracle.env"
+    set +a
 fi
 
-if [ -z "${REMAGIC_SESSION:-}" ]; then
-    systemctl stop xochitl
+if ! cd "$HERE"; then
+    echo "riddle-takeover: cannot enter the bundle directory" >&2
+    exit 127
 fi
-rm -f /tmp/epframebuffer.lock      # stale EPD lock blocks the engine
-[ -z "${REMAGIC_SESSION:-}" ] && sleep 1
 
-cd "$HERE"
-# libquill.so ships in this bundle; libqsgepaper.so (reMarkable's proprietary
-# engine) comes from the device's own scenegraph plugin dir. We search the
-# bundle first, then a standalone /home/root/quill install, then the plugin dir.
-LD_LIBRARY_PATH="$HERE:/home/root/quill:/usr/lib/plugins/scenegraph" \
+if [ -n "$REMAGIC_OWNS_PANEL" ]; then
+    unset QUILL_PANEL_WAKE_TAG QUILL_PANEL_WAKE_LOCK QUILL_PANEL_WAKE_UNLOCK
+    exec env \
+        LD_LIBRARY_PATH="$HERE:/home/root/quill:/usr/lib/plugins/scenegraph${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+        PAPERTERM_SHELL= HOME=/home/root \
+        "$HERE/riddle"
+fi
+
+exec env \
+    QUILL_RUNTIME_DIR="$HERE" \
     PAPERTERM_SHELL= HOME=/home/root \
-    "$HERE/riddle"
-echo "riddle-takeover: diary closed ($?), restoring xochitl"
+    "$HERE/takeover.sh" "$HERE/riddle"

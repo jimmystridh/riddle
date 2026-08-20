@@ -1,4 +1,4 @@
-//! riddle — the diary of Tom Riddle, for the reMarkable Paper Pro.
+//! riddle — the diary of Tom Riddle, for reMarkable paper tablets.
 //!
 //! Write on the page with the pen. After a pause the diary drinks your ink,
 //! and an answer writes itself onto the page in a flowing hand, then fades.
@@ -7,7 +7,9 @@
 //! QTFB_KEY is set, or full takeover via the vendor engine (quill) when
 //! built with --features takeover and launched with xochitl stopped.
 
+mod device;
 mod display;
+mod evdev;
 mod fb;
 mod help;
 mod ink;
@@ -18,16 +20,15 @@ mod power;
 mod qtfb;
 mod script;
 mod surface;
+mod termination;
 mod touch;
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ab_glyph::FontRef;
 
-use fb::{BBox, SCREEN_H, SCREEN_W};
+use fb::{BBox, Screen};
 use oracle::Event;
 use surface::{Surface, BLACK, FADED, WHITE};
 
@@ -179,44 +180,53 @@ fn build_ctx(store: &Option<memory::MemoryStore>) -> oracle::TurnContext {
 }
 
 fn run() -> std::io::Result<()> {
+    // Block termination before Quill starts vendor worker threads. The main
+    // loop consumes the signals through signalfd on Linux.
+    let mut termination = termination::Termination::block()?;
     let font = FontRef::try_from_slice(FONT_TTF).map_err(std::io::Error::other)?;
 
-    let (disp, mut surf) = display::Display::open()?;
-    let takeover = matches!(disp, display::Display::Quill);
+    let mut opened_display = display::Display::open()?;
+    let (disp, surf) = opened_display.parts();
+    let screen = surf.screen();
+    let profile = disp.profile();
+    let takeover = disp.is_takeover();
     eprintln!(
-        "riddle: display {} ({}x{} stride {})",
+        "riddle: display {} on {} ({}x{} stride {})",
         if takeover { "quill/takeover" } else { "qtfb" },
-        surf.w,
-        surf.h,
-        surf.stride
+        profile.model().name(),
+        surf.width(),
+        surf.height(),
+        surf.stride()
     );
 
-    let mut pen_dev = match pen::PenDevice::open() {
+    let mut pen_dev = match pen::PenDevice::open(profile) {
         Ok(p) => Some(p),
+        Err(e) if takeover => {
+            return Err(std::io::Error::other(format!("takeover pen unavailable: {e}")));
+        }
         Err(e) => {
             eprintln!("riddle: raw pen unavailable ({e}), falling back to qtfb pen events");
             None
         }
     };
     // Takeover mode: touch is ours too; 5-finger tap = quit.
-    let mut touch_dev = if takeover { touch::TouchDevice::open().ok() } else { None };
-    // Takeover mode: the power button is ours too (sleep page + suspend).
-    let mut power_dev = if takeover {
-        power::PowerButton::open().map_err(|e| eprintln!("riddle: no power button ({e})")).ok()
+    let mut touch_dev = if takeover {
+        touch::TouchDevice::open()
+            .map_err(|e| eprintln!("riddle: no touch device ({e})"))
+            .ok()
     } else {
         None
     };
-    // Ignore power presses briefly after a wake: the waking press itself (and
-    // key bounce) arrives on our grabbed fd and must not re-suspend.
-    let mut power_grace = Instant::now();
-
-    let sigterm = Arc::new(AtomicBool::new(false));
-    signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&sigterm))?;
-    signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&sigterm))?;
+    // Takeover mode: the power button is ours too (sleep page + suspend).
+    let mut power_controller = if takeover {
+        power::PowerController::open().map_err(|e| eprintln!("riddle: no power button ({e})")).ok()
+    } else {
+        None
+    };
 
     // Blank page.
-    surf.fill_rect(0, 0, SCREEN_W, SCREEN_H, WHITE);
-    disp.update_all(surf.w, surf.h);
+    surf.fill_rect(0, 0, screen.w, screen.h, WHITE);
+    disp.update_all()?;
 
     // The diary's memory (None = RIDDLE_MEMORY=off or the dir is unusable).
     let mut store = memory::MemoryStore::open();
@@ -237,7 +247,7 @@ fn run() -> std::io::Result<()> {
         }
     };
 
-    let mut user_ink = ink::Ink::new();
+    let mut user_ink = ink::Ink::new(screen);
     let mut state = State::Listening { last_pen: None };
     let mut pen_down = false;
     // The turn being remembered: strokes captured at commit, transcript and
@@ -253,7 +263,7 @@ fn run() -> std::io::Result<()> {
     // registers.
     let mut stylus_on = false;
     let mut stylus_tapped = false;
-    let mut ink_dirty = BBox::empty();
+    let mut ink_dirty = BBox::empty(screen);
     let mut last_flush = Instant::now();
     // Takeover swaps are cheap and synchronous; qtfb needs coalescing.
     let flush_every = if takeover { Duration::from_millis(8) } else { Duration::from_millis(35) };
@@ -261,7 +271,7 @@ fn run() -> std::io::Result<()> {
     eprintln!("riddle: the diary is open");
 
     loop {
-        if sigterm.load(Ordering::Relaxed) {
+        if termination.requested() {
             break;
         }
         if let Some(ref mut t) = touch_dev {
@@ -272,42 +282,22 @@ fn run() -> std::io::Result<()> {
         }
 
         // ---- power button: sleep page, suspend, restore on wake ----
-        if let Some(ref mut p) = power_dev {
-            let pressed = p.drain_pressed();
-            if pressed && Instant::now() >= power_grace {
+        if let Some(ref mut p) = power_controller {
+            if let Some(request) = p.poll_sleep() {
                 eprintln!("riddle: sleeping (power button)");
-                let saved = help::show_sleep(&mut surf, &font);
-                disp.full_refresh(surf.w, surf.h);
-                // Let the flashing refresh finish before the panel loses power.
-                std::thread::sleep(Duration::from_millis(800));
-                // Suspend, and confirm via the kernel's success counter. The
-                // EPD regulator refuses to sleep while its post-update vpdd
-                // timer (≤30s) runs — the whole suspend aborts with "Some
-                // devices failed to suspend" — so retry until it sticks.
-                let count0 = power::suspend_count();
-                let mut attempts = 0;
-                'sleeping: loop {
-                    if p.grabbed {
-                        let _ = std::process::Command::new("systemctl").arg("suspend").status();
-                    }
-                    attempts += 1;
-                    let t0 = Instant::now();
-                    while t0.elapsed() < Duration::from_secs(6) {
-                        std::thread::sleep(Duration::from_millis(400));
-                        if power::suspend_count() > count0 {
-                            break 'sleeping;
-                        }
-                    }
-                    if attempts >= 8 {
-                        eprintln!("riddle: suspend never happened ({attempts} tries); waking the page");
+                let saved = help::show_sleep(surf, &font);
+                disp.full_refresh()?;
+                match p.sleep(request, &mut termination) {
+                    power::SleepOutcome::Terminated => {
+                        eprintln!("riddle: termination requested while suspending");
                         break;
                     }
-                    eprintln!("riddle: suspend aborted (EPD discharge timer), retrying");
+                    power::SleepOutcome::Woke => {}
                 }
                 eprintln!("riddle: waking");
-                help::restore_sleep(&mut surf, &saved);
-                disp.full_refresh(surf.w, surf.h);
-                power::wifi_heal();
+                help::restore_sleep(surf, &saved);
+                disp.full_refresh()?;
+                p.finish_sleep();
                 // Discard input that queued while asleep — stale pen events
                 // would otherwise replay as phantom ink on the restored page.
                 if let Some(ref mut pd) = pen_dev {
@@ -316,86 +306,52 @@ fn run() -> std::io::Result<()> {
                 if let Some(ref mut td) = touch_dev {
                     let _ = td.drain_check_quit();
                 }
-                p.drain_pressed();
-                power_grace = Instant::now() + Duration::from_secs(3);
             }
         }
 
-        // ---- raw pen (preferred path) ----
-        if let Some(ref mut pdev) = pen_dev {
-            for s in pdev.drain() {
-                let writing = s.touching && s.pressure > 40;
-                stylus_on = writing;
-                stylus_tapped |= writing;
-                if !writing {
-                    if pen_down {
-                        pen_down = false;
-                        user_ink.pen_up();
-                        if let State::Listening { ref mut last_pen } = state {
-                            *last_pen = Some(Instant::now());
-                        }
-                    }
-                    continue;
-                }
-                match state {
-                    State::Listening { ref mut last_pen } => {
-                        pen_down = true;
-                        let d = match s.tool {
-                            pen::Tool::Pen => {
-                                let r = 2 + s.pressure * 3 / pen::MAX_PRESSURE;
-                                user_ink.pen_point(&mut surf, s.x, s.y, r)
-                            }
-                            pen::Tool::Eraser => user_ink.erase_point(&mut surf, s.x, s.y, 22),
-                        };
-                        if !d.is_empty() {
-                            ink_dirty.add(d.x0, d.y0, 0);
-                            ink_dirty.add(d.x1, d.y1, 0);
-                        }
-                        *last_pen = Some(Instant::now());
-                    }
-                    State::Lingering { region, .. } => {
-                        state = State::FadingReply { stage: 0, next: Instant::now(), region };
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        // ---- window-system events (qtfb close detection + pen fallback) ----
-        let events = match disp.pump() {
-            Ok(v) => v,
+        // Both input backends become the same app-level pen stream here.
+        let mut pen_samples = pen_dev.as_mut().map_or_else(Vec::new, pen::PenDevice::drain);
+        let window_samples = match disp.pump() {
+            Ok(samples) => samples,
             Err(_) => break, // qtfb window closed
         };
-        for ev in events {
-            if pen_dev.is_some() {
-                continue;
-            }
-            match ev.input_type {
-                qtfb::INPUT_PEN_PRESS | qtfb::INPUT_PEN_UPDATE => {
-                    stylus_on = true;
-                    stylus_tapped = true;
+        if pen_dev.is_none() {
+            pen_samples.extend(window_samples);
+        }
+        for sample in pen_samples {
+            let writing = sample.touching && sample.pressure > 40;
+            stylus_on = writing;
+            stylus_tapped |= writing;
+            if !writing {
+                if pen_down {
+                    pen_down = false;
+                    user_ink.pen_up();
                     if let State::Listening { ref mut last_pen } = state {
-                        pen_down = true;
-                        let r = 2 + ev.d.clamp(0, 100) / 45;
-                        let d = user_ink.pen_point(&mut surf, ev.x, ev.y, r);
-                        if !d.is_empty() {
-                            ink_dirty.add(d.x0, d.y0, 0);
-                            ink_dirty.add(d.x1, d.y1, 0);
-                        }
                         *last_pen = Some(Instant::now());
-                    } else if let State::Lingering { region, .. } = state {
-                        state = State::FadingReply { stage: 0, next: Instant::now(), region };
                     }
                 }
-                qtfb::INPUT_PEN_RELEASE => {
-                    stylus_on = false;
-                    if pen_down {
-                        pen_down = false;
-                        user_ink.pen_up();
-                        if let State::Listening { ref mut last_pen } = state {
-                            *last_pen = Some(Instant::now());
+                continue;
+            }
+            match state {
+                State::Listening { ref mut last_pen } => {
+                    pen_down = true;
+                    let dirty = match sample.tool {
+                        pen::Tool::Pen => {
+                            let radius = 2 + sample.pressure * 3 / pen::MAX_PRESSURE;
+                            user_ink.pen_point(surf, sample.x, sample.y, radius)
                         }
+                        pen::Tool::Eraser => {
+                            user_ink.erase_point(surf, sample.x, sample.y, 22)
+                        }
+                    };
+                    if !dirty.is_empty() {
+                        ink_dirty.add(dirty.x0, dirty.y0, 0);
+                        ink_dirty.add(dirty.x1, dirty.y1, 0);
                     }
+                    *last_pen = Some(Instant::now());
+                }
+                State::Lingering { region, .. } => {
+                    state = State::FadingReply { stage: 0, next: Instant::now(), region };
                 }
                 _ => {}
             }
@@ -405,7 +361,7 @@ fn run() -> std::io::Result<()> {
         if !ink_dirty.is_empty() && last_flush.elapsed() >= flush_every {
             let (x, y, w, h) = ink_dirty.rect();
             disp.update(x, y, w, h, true);
-            ink_dirty = BBox::empty();
+            ink_dirty.clear();
             last_flush = Instant::now();
         }
 
@@ -413,7 +369,7 @@ fn run() -> std::io::Result<()> {
         state = match state {
             State::Listening { last_pen } => match last_pen {
                 Some(t) if !pen_down && t.elapsed() >= IDLE_COMMIT && !user_ink.is_empty() => {
-                    if region_all_white(&surf, user_ink.bbox) {
+                    if region_all_white(surf, user_ink.bbox) {
                         // Everything was erased before the pause: nothing to
                         // commit (and no phantom "?" from erased strokes).
                         user_ink.clear();
@@ -424,7 +380,7 @@ fn run() -> std::io::Result<()> {
                         surf.fill_rect(qx as usize, qy as usize, qw as usize, qh as usize, WHITE);
                         disp.update(qx, qy, qw, qh, false);
                         user_ink.clear();
-                        let panel = help::show(&mut surf, &font, takeover);
+                        let panel = help::show(surf, &font, takeover);
                         let (px, py, pw, ph) = panel.region.rect();
                         disp.update(px, py, pw, ph, false);
                         eprintln!("riddle: guide shown");
@@ -432,11 +388,11 @@ fn run() -> std::io::Result<()> {
                     } else if oracle.is_none() {
                         // No spirit at all: don't eat ink that nothing will
                         // answer — leave the writing and put the reason below.
-                        let y = (user_ink.bbox.y1 + 90).min(SCREEN_H as i32 - 400);
-                        let plan = plan_reply(&font, &oracle_excuse("no oracle"), Some(y));
+                        let y = (user_ink.bbox.y1 + 90).min(screen.h as i32 - 400);
+                        let plan = plan_reply(&font, &oracle_excuse("no oracle"), Some(y), screen);
                         State::Replying { plan, next: Instant::now(), rx: None }
                     } else {
-                        if let Err(e) = user_ink.to_png(&surf, PNG_PATH) {
+                        if let Err(e) = user_ink.to_png(surf, PNG_PATH) {
                             eprintln!("riddle: rasterize failed: {e}");
                         }
                         // Remember this page: strokes now (they're cleared
@@ -470,7 +426,7 @@ fn run() -> std::io::Result<()> {
             State::Drinking { stage, next, region, rx } => {
                 const STAGES: u32 = 14;
                 if Instant::now() >= next {
-                    ink::dissolve_pass(&mut surf, region, stage, STAGES);
+                    ink::dissolve_pass(surf, region, stage, STAGES);
                     let (x, y, w, h) = region.rect();
                     disp.update(x, y, w, h, true);
                     if stage + 1 >= STAGES {
@@ -486,19 +442,19 @@ fn run() -> std::io::Result<()> {
 
             State::Thinking { rx, pulse, blot_on, since } => match rx.try_recv() {
                 Ok(result) => {
-                    surf.fill_rect(SCREEN_W / 2 - 14, SCREEN_H / 2 - 14, 28, 28, WHITE);
-                    disp.update(SCREEN_W as i32 / 2 - 14, SCREEN_H as i32 / 2 - 14, 28, 28, true);
+                    surf.fill_rect(screen.w / 2 - 14, screen.h / 2 - 14, 28, 28, WHITE);
+                    disp.update(screen.w as i32 / 2 - 14, screen.h as i32 / 2 - 14, 28, 28, true);
                     // First streamed event: start writing now; keep the
                     // receiver so the rest of the reply can append itself.
                     match result {
                         Ok(Event::Show(id)) => {
                             // An incantation: the rest of this turn is the
                             // conjured memory, not a reply. (rx drops here.)
-                            match conjure(&font, &store, id, &mut surf, &disp) {
+                            match conjure(&font, &store, id, surf, disp)? {
                                 Some(st) => st,
                                 None => {
                                     eprintln!("riddle: memory {id} is missing");
-                                    let plan = plan_reply(&font, &oracle_excuse("lost page"), None);
+                                    let plan = plan_reply(&font, &oracle_excuse("lost page"), None, screen);
                                     turn_failed = true;
                                     State::Replying { plan, next: Instant::now(), rx: None }
                                 }
@@ -506,7 +462,7 @@ fn run() -> std::io::Result<()> {
                         }
                         Ok(Event::Ink(text)) => {
                             turn_reply.push_str(&text);
-                            let plan = plan_reply(&font, &text, None);
+                            let plan = plan_reply(&font, &text, None, screen);
                             State::Replying { plan, next: Instant::now(), rx: Some(rx) }
                         }
                         Ok(Event::Transcript(t)) => {
@@ -518,7 +474,7 @@ fn run() -> std::io::Result<()> {
                         Err(e) => {
                             eprintln!("riddle: oracle failed: {e}");
                             turn_failed = true;
-                            let plan = plan_reply(&font, &oracle_excuse(&e), None);
+                            let plan = plan_reply(&font, &oracle_excuse(&e), None, screen);
                             State::Replying { plan, next: Instant::now(), rx: None }
                         }
                     }
@@ -528,12 +484,12 @@ fn run() -> std::io::Result<()> {
                         // The oracle never answered (stalled stream, dead pi):
                         // stop pulsing and say so instead of thinking forever.
                         eprintln!("riddle: oracle timed out after {}s", ORACLE_PATIENCE.as_secs());
-                        surf.fill_rect(SCREEN_W / 2 - 14, SCREEN_H / 2 - 14, 28, 28, WHITE);
-                        disp.update(SCREEN_W as i32 / 2 - 14, SCREEN_H as i32 / 2 - 14, 28, 28, true);
-                        let plan = plan_reply(&font, &oracle_excuse("timed out"), None);
+                        surf.fill_rect(screen.w / 2 - 14, screen.h / 2 - 14, 28, 28, WHITE);
+                        disp.update(screen.w as i32 / 2 - 14, screen.h as i32 / 2 - 14, 28, 28, true);
+                        let plan = plan_reply(&font, &oracle_excuse("timed out"), None, screen);
                         State::Replying { plan, next: Instant::now(), rx: None }
                     } else if pulse.elapsed() >= Duration::from_millis(600) {
-                        let (cx, cy) = (SCREEN_W as i32 / 2, SCREEN_H as i32 / 2);
+                        let (cx, cy) = (screen.w as i32 / 2, screen.h as i32 / 2);
                         if blot_on {
                             surf.fill_rect(cx as usize - 14, cy as usize - 14, 28, 28, WHITE);
                         } else {
@@ -554,15 +510,15 @@ fn run() -> std::io::Result<()> {
                 if let Some(ref r) = rx {
                     let drop_rx = match r.try_recv() {
                         Ok(Ok(Event::Ink(more))) => {
-                            if plan.next_y > SCREEN_H as i32 - 200 {
+                            if plan.next_y > screen.h as i32 - 200 {
                                 // The page is full: let the rest go unwritten
                                 // rather than inking below the visible page.
                                 eprintln!("riddle: reply reached the page bottom; trailing text dropped");
                                 true
                             } else {
-                                turn_reply.push_str(" ");
+                                turn_reply.push(' ');
                                 turn_reply.push_str(&more);
-                                append_reply(&font, &mut plan, &more);
+                                append_reply(&font, &mut plan, &more, screen);
                                 false
                             }
                         }
@@ -587,7 +543,7 @@ fn run() -> std::io::Result<()> {
                     }
                 }
                 if Instant::now() >= next {
-                    let mut dirty = BBox::empty();
+                    let mut dirty = BBox::empty(screen);
                     let mut budget = 26;
                     while budget > 0 && plan.stroke_i < plan.strokes.len() {
                         let stroke = &plan.strokes[plan.stroke_i];
@@ -647,7 +603,7 @@ fn run() -> std::io::Result<()> {
             State::Help { panel, until } => match panel {
                 Some(p) => {
                     if stylus_tapped || Instant::now() >= until {
-                        let region = p.dismiss(&mut surf);
+                        let region = p.dismiss(surf);
                         let (x, y, w, h) = region.rect();
                         disp.update(x, y, w, h, false);
                         eprintln!("riddle: guide dismissed");
@@ -664,13 +620,13 @@ fn run() -> std::io::Result<()> {
             State::Conjuring { mut plan, next, saved } => {
                 if stylus_tapped {
                     // The writer interrupts: today's page returns at once.
-                    surf.paste_rect(0, 0, SCREEN_W, SCREEN_H, &saved);
-                    disp.full_refresh(surf.w, surf.h);
+                    surf.paste_rect(0, 0, screen.w, screen.h, &saved);
+                    disp.full_refresh()?;
                     State::MemoryShown { saved: None, until: Instant::now(), region: plan.region }
                 } else if Instant::now() >= next {
                     // The memory pours back faster than Tom writes: it is
                     // remembered, not composed.
-                    let mut dirty = BBox::empty();
+                    let mut dirty = BBox::empty(screen);
                     let mut budget = 48;
                     while budget > 0 && plan.stroke_i < plan.strokes.len() {
                         let stroke = &plan.strokes[plan.stroke_i];
@@ -713,8 +669,8 @@ fn run() -> std::io::Result<()> {
                 Some(s) => {
                     if stylus_tapped || Instant::now() >= until {
                         // The paper swallows its memory; today's page returns.
-                        surf.paste_rect(0, 0, SCREEN_W, SCREEN_H, &s);
-                        disp.full_refresh(surf.w, surf.h);
+                        surf.paste_rect(0, 0, screen.w, screen.h, &s);
+                        disp.full_refresh()?;
                         eprintln!("riddle: memory dismissed");
                         State::MemoryShown { saved: None, until, region }
                     } else {
@@ -729,11 +685,11 @@ fn run() -> std::io::Result<()> {
             State::FadingReply { stage, next, region } => {
                 const STAGES: u32 = 10;
                 if Instant::now() >= next {
-                    ink::dissolve_pass(&mut surf, region, stage, STAGES);
+                    ink::dissolve_pass(surf, region, stage, STAGES);
                     let (x, y, w, h) = region.rect();
                     disp.update(x, y, w, h, true);
                     if stage + 1 >= STAGES {
-                        disp.full_refresh(surf.w, surf.h);
+                        disp.full_refresh()?;
                         State::Listening { last_pen: None }
                     } else {
                         State::FadingReply { stage: stage + 1, next: Instant::now() + Duration::from_millis(80), region }
@@ -749,7 +705,6 @@ fn run() -> std::io::Result<()> {
     }
 
     eprintln!("riddle: the diary closes");
-    disp.terminate();
     Ok(())
 }
 
@@ -798,24 +753,29 @@ fn conjure(
     id: u64,
     surf: &mut Surface,
     disp: &display::Display,
-) -> Option<State> {
-    let s = store.as_ref()?;
-    let entry = s.get(id)?.clone();
+) -> std::io::Result<Option<State>> {
+    let screen = surf.screen();
+    let Some(s) = store.as_ref() else {
+        return Ok(None);
+    };
+    let Some(entry) = s.get(id).cloned() else {
+        return Ok(None);
+    };
     let strokes = s.strokes(id).unwrap_or_default();
     eprintln!("riddle: conjuring memory {id} ({})", memory::spoken_date(id));
 
-    let saved = surf.copy_rect(0, 0, SCREEN_W, SCREEN_H);
-    surf.fill_rect(0, 0, SCREEN_W, SCREEN_H, WHITE);
-    disp.update_all(surf.w, surf.h);
+    let saved = surf.copy_rect(0, 0, screen.w, screen.h);
+    surf.fill_rect(0, 0, screen.w, screen.h, WHITE);
+    disp.update_all()?;
 
     let mut all: Vec<Vec<(i32, i32, i32)>> = Vec::new();
-    let mut region = BBox::empty();
+    let mut region = BBox::empty(screen);
 
     // The date, small and centered near the top, like a diary heading.
     let date = memory::spoken_date(entry.id);
     let mut raster = script::rasterize_line(font, &date, 54.0);
     script::thin(&mut raster);
-    let x0 = (SCREEN_W as i32 - raster.width as i32) / 2;
+    let x0 = (screen.w as i32 - raster.width as i32) / 2;
     let mut ink_bottom = 64;
     for stroke in script::trace(&raster) {
         let mapped: Vec<(i32, i32, i32)> =
@@ -838,8 +798,8 @@ fn conjure(
 
     // Tom's old reply, below.
     if !entry.reply.is_empty() {
-        let y = (ink_bottom + 130).min(SCREEN_H as i32 - 400);
-        let reply = plan_reply(font, &entry.reply, Some(y));
+        let y = (ink_bottom + 130).min(screen.h as i32 - 400);
+        let reply = plan_reply(font, &entry.reply, Some(y), screen);
         for stroke in reply.strokes {
             let mapped: Vec<(i32, i32, i32)> = stroke.iter().map(|&(x, y)| (x, y, 2)).collect();
             for &(x, y, r) in &mapped {
@@ -849,23 +809,23 @@ fn conjure(
         }
     }
 
-    Some(State::Conjuring {
+    Ok(Some(State::Conjuring {
         plan: ConjurePlan { strokes: all, stroke_i: 0, point_i: 0, region },
         next: Instant::now(),
         saved,
-    })
+    }))
 }
 
 /// Lay out reply text and produce screen-space strokes. `y_start` continues a
 /// streamed reply below its previous chunk; None places the first chunk.
-fn plan_reply(font: &FontRef, text: &str, y_start: Option<i32>) -> WritePlan {
-    let max_w = (SCREEN_W as i32 - 2 * MARGIN_X) as f32;
+fn plan_reply(font: &FontRef, text: &str, y_start: Option<i32>, screen: Screen) -> WritePlan {
+    let max_w = (screen.w as i32 - 2 * MARGIN_X) as f32;
     let lines = script::wrap(font, text, REPLY_PX, max_w);
     let line_h = (REPLY_PX * 1.25) as i32;
     let total_h = line_h * lines.len() as i32;
-    let mut y = y_start.unwrap_or(((SCREEN_H as i32 - total_h) / 3).max(60));
+    let mut y = y_start.unwrap_or(((screen.h as i32 - total_h) / 3).max(60));
     let mut strokes = Vec::new();
-    let mut region = BBox::empty();
+    let mut region = BBox::empty(screen);
     let mut seed = 0x1234u32;
     let mut jitter = move || {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -876,7 +836,7 @@ fn plan_reply(font: &FontRef, text: &str, y_start: Option<i32>) -> WritePlan {
         let mut raster = script::rasterize_line(font, line_text, REPLY_PX);
         script::thin(&mut raster);
         let line_strokes = script::trace(&raster);
-        let x0 = (SCREEN_W as i32 - raster.width as i32) / 2;
+        let x0 = (screen.w as i32 - raster.width as i32) / 2;
         let wobble = jitter();
         for s in line_strokes {
             let mapped: Vec<(i32, i32)> = s.iter().map(|&(sx, sy)| (x0 + sx, y + sy + wobble)).collect();
@@ -892,8 +852,8 @@ fn plan_reply(font: &FontRef, text: &str, y_start: Option<i32>) -> WritePlan {
 }
 
 /// Splice a streamed continuation chunk into a running write animation.
-fn append_reply(font: &FontRef, plan: &mut WritePlan, more: &str) {
-    let cont = plan_reply(font, more, Some(plan.next_y));
+fn append_reply(font: &FontRef, plan: &mut WritePlan, more: &str, screen: Screen) {
+    let cont = plan_reply(font, more, Some(plan.next_y), screen);
     if cont.strokes.is_empty() {
         return;
     }

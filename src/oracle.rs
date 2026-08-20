@@ -16,10 +16,13 @@
 //! `RIDDLE_OPENAI_MODEL`) to use HTTP; otherwise riddle falls back to pi.
 
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread;
+
+type EventSender = Sender<Result<Event, String>>;
+type PendingReply = Arc<Mutex<Option<EventSender>>>;
 
 const DATA_DIR: &str = "/home/root/riddle-data";
 const NODE_BIN: &str = "/home/root/node/bin";
@@ -192,7 +195,7 @@ impl Oracle {
 
     /// Send a handwriting turn; reply events stream on `tx`, which is dropped
     /// when the reply is complete.
-    pub fn ask(&self, png_path: &str, ctx: &TurnContext, tx: Sender<Result<Event, String>>) {
+    pub fn ask(&self, png_path: &str, ctx: &TurnContext, tx: EventSender) {
         match self {
             Oracle::Http(o) => o.ask(png_path, ctx, tx),
             Oracle::Pi(o) => o.ask(png_path, ctx, tx),
@@ -217,13 +220,13 @@ pub struct PiOracle {
     stdin: Arc<Mutex<ChildStdin>>,
     /// Where to deliver the current reply's events. Set before each prompt,
     /// dropped on agent_end so the receiver sees a disconnect when done.
-    pending: Arc<Mutex<Option<Sender<Result<Event, String>>>>>,
+    pending: PendingReply,
     /// The current turn's stream parser (routing + transcription).
     parser: Arc<Mutex<Option<StreamParser>>>,
     /// When the current prompt was sent; the reader thread logs the time to
     /// first delivered chunk (the latency the writer actually feels).
     asked: Arc<Mutex<Option<std::time::Instant>>>,
-    _child: Child,
+    child: Child,
 }
 
 impl PiOracle {
@@ -252,7 +255,8 @@ impl PiOracle {
         // the PARENT's PATH, not the child env we set below, so a bare "pi"
         // would not be found when riddle is launched with a minimal PATH.
         let pi_bin = format!("{node_bin}/pi");
-        let mut child = Command::new(&pi_bin)
+        let mut command = crate::termination::command(&pi_bin);
+        command
             .current_dir(DATA_DIR)
             .env("HOME", "/home/root")
             .env("PATH", format!("{node_bin}:{path}"))
@@ -273,15 +277,14 @@ impl PiOracle {
                 std::fs::File::create("/tmp/riddle-oracle.log")
                     .map(Stdio::from)
                     .unwrap_or_else(|_| Stdio::null()),
-            )
-            .spawn()?;
+            );
+        let mut child = command.spawn()?;
 
         let pid = child.id();
         eprintln!("riddle: oracle pi rpc spawned (pid {pid}, bin {pi_bin})");
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
-        let pending: Arc<Mutex<Option<Sender<Result<Event, String>>>>> =
-            Arc::new(Mutex::new(None));
+        let pending: PendingReply = Arc::new(Mutex::new(None));
         let parser: Arc<Mutex<Option<StreamParser>>> = Arc::new(Mutex::new(None));
 
         // Reader thread: parse JSONL events, feeding the running reply text
@@ -353,12 +356,12 @@ impl PiOracle {
             }
         });
 
-        Ok(Self { stdin: Arc::new(Mutex::new(stdin)), pending, parser, asked, _child: child })
+        Ok(Self { stdin: Arc::new(Mutex::new(stdin)), pending, parser, asked, child })
     }
 
     /// Send a handwriting turn. Reply events are delivered on `tx` as they
     /// stream; `tx` is dropped when the reply is complete.
-    pub fn ask(&self, png_path: &str, ctx: &TurnContext, tx: Sender<Result<Event, String>>) {
+    pub fn ask(&self, png_path: &str, ctx: &TurnContext, tx: EventSender) {
         let img = match std::fs::read(png_path) {
             Ok(b) => base64(&b),
             Err(e) => {
@@ -382,6 +385,20 @@ impl PiOracle {
             if let Some(tx) = self.pending.lock().unwrap().take() {
                 let _ = tx.send(Err("pi rpc write failed".into()));
             }
+        }
+    }
+}
+
+impl Drop for PiOracle {
+    fn drop(&mut self) {
+        match self.child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => {}
+            Err(error) => eprintln!("riddle: could not inspect oracle process: {error}"),
+        }
+        let _ = self.child.kill();
+        if let Err(error) = self.child.wait() {
+            eprintln!("riddle: could not reap oracle process: {error}");
         }
     }
 }
@@ -428,7 +445,7 @@ impl HttpOracle {
         Ok(Self { base, key, model, max_tokens, reasoning, remember })
     }
 
-    pub fn ask(&self, png_path: &str, ctx: &TurnContext, tx: Sender<Result<Event, String>>) {
+    pub fn ask(&self, png_path: &str, ctx: &TurnContext, tx: EventSender) {
         let img = match std::fs::read(png_path) {
             Ok(b) => base64(&b),
             Err(e) => {

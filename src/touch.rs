@@ -1,187 +1,191 @@
-//! Raw multitouch gestures for takeover mode.
-//! One-finger swipe pages, two-finger drag scrolls, two-finger tap undoes,
-//! three-finger tap redoes, and five fingers exits.
+//! Raw multitouch input for takeover mode. Riddle owns one gesture here:
+//! touching with five fingers requests a clean exit.
 
 use std::io;
-use std::os::fd::RawFd;
+
+use crate::evdev::{self, AxisInfo, InputEvent, Role};
 
 const EV_SYN: u16 = 0;
 const SYN_REPORT: u16 = 0;
 const EV_ABS: u16 = 3;
 const ABS_MT_SLOT: u16 = 47;
-const ABS_MT_POSITION_Y: u16 = 54;
 const ABS_MT_TRACKING_ID: u16 = 57;
-const EVIOCGRAB: libc::c_ulong = 0x40044590;
-const MAX_SLOTS: usize = 16;
-const SCREEN_H: i32 = 2160;
-const TOUCH_MAX_Y: i32 = 2832;
-const TAP_SLOP: i32 = 45;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Gesture {
-    Quit,
-    Undo,
-    Redo,
-    /// Positive values move down through the document.
-    Scroll(i32),
-    /// Direction (+1 down, -1 up); caller chooses page size.
-    Page(i32),
-}
-
-#[derive(Clone, Copy, Default)]
-struct Slot {
-    active: bool,
-    start_y: i32,
-    y: i32,
-}
+const MAX_TOUCH_SLOTS: usize = 64;
 
 pub struct TouchDevice {
-    fd: RawFd,
-    slots: [Slot; MAX_SLOTS],
-    cur: usize,
-    max_fingers: usize,
-    frame_y: Option<i32>,
-    total_motion: i32,
-    quit_sent: bool,
+    device: evdev::Device,
+    state: TouchState,
 }
 
 impl TouchDevice {
     pub fn open() -> io::Result<Self> {
-        for i in 0..8 {
-            let name_path = format!("/sys/class/input/event{i}/device/name");
-            if let Ok(name) = std::fs::read_to_string(&name_path) {
-                if name.to_lowercase().contains("touch") {
-                    let path = std::ffi::CString::new(format!("/dev/input/event{i}")).unwrap();
-                    let fd =
-                        unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK) };
-                    if fd < 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    unsafe { libc::ioctl(fd, EVIOCGRAB, 1i32) };
-                    return Ok(Self {
-                        fd,
-                        slots: [Slot::default(); MAX_SLOTS],
-                        cur: 0,
-                        max_fingers: 0,
-                        frame_y: None,
-                        total_motion: 0,
-                        quit_sent: false,
-                    });
-                }
+        let (device, slot_axis) = evdev::Device::open_matching(Role::Touch, |fd| {
+            let slot_axis = evdev::axis_info(fd, ABS_MT_SLOT)?;
+            if !evdev::event_code_supported(fd, EV_ABS, ABS_MT_TRACKING_ID)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "touch candidate has no tracking-id axis",
+                ));
             }
-        }
-        Err(io::Error::new(io::ErrorKind::NotFound, "no touch device"))
+            Ok(slot_axis)
+        })?;
+        let state = TouchState::new(slot_axis)?;
+        eprintln!(
+            "riddle: touch {} ({}) slots={}..{} (grabbed: {})",
+            device.path(),
+            device.name(),
+            slot_axis.minimum,
+            slot_axis.maximum,
+            device.grabbed(),
+        );
+        Ok(Self { device, state })
     }
 
-    /// Drain and discard touch input, then cancel every partial gesture. Used
-    /// for palm rejection while the marker is in digitizer proximity.
-    pub fn suppress(&mut self) {
-        let _ = self.drain();
-        self.slots = [Slot::default(); MAX_SLOTS];
-        self.max_fingers = 0;
-        self.frame_y = None;
-        self.total_motion = 0;
-        self.quit_sent = false;
-    }
-
-    /// Compatibility helper for takeover apps that only use five-finger exit.
     pub fn drain_check_quit(&mut self) -> bool {
-        self.drain().contains(&Gesture::Quit)
-    }
-
-    pub fn drain(&mut self) -> Vec<Gesture> {
-        let mut out = Vec::new();
-        let mut buf = [0u8; 24 * 64];
-        loop {
-            let n =
-                unsafe { libc::read(self.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-            if n <= 0 {
-                break;
+        let events = match self.device.drain() {
+            Ok(events) => events,
+            Err(error) => {
+                eprintln!("riddle: touch input read failed: {error}");
+                return false;
             }
-            for chunk in buf[..n as usize].chunks_exact(24) {
-                let etype = u16::from_le_bytes(chunk[16..18].try_into().unwrap());
-                let code = u16::from_le_bytes(chunk[18..20].try_into().unwrap());
-                let value = i32::from_le_bytes(chunk[20..24].try_into().unwrap());
-                if etype == EV_ABS && code == ABS_MT_SLOT {
-                    self.cur = (value.max(0) as usize).min(MAX_SLOTS - 1);
-                } else if etype == EV_ABS && code == ABS_MT_POSITION_Y {
-                    self.slots[self.cur].y = value;
-                    if self.slots[self.cur].active && self.slots[self.cur].start_y == i32::MIN {
-                        self.slots[self.cur].start_y = value;
-                    }
-                } else if etype == EV_ABS && code == ABS_MT_TRACKING_ID {
-                    if value != -1 {
-                        self.slots[self.cur] = Slot {
-                            active: true,
-                            start_y: i32::MIN,
-                            y: self.slots[self.cur].y,
-                        };
-                    } else {
-                        self.slots[self.cur].active = false;
-                    }
-                } else if etype == EV_SYN && code == SYN_REPORT {
-                    self.finish_frame(&mut out);
-                }
-            }
+        };
+        let mut quit = false;
+        for event in events {
+            quit |= self.state.handle(event);
         }
-        out
-    }
-
-    fn finish_frame(&mut self, out: &mut Vec<Gesture>) {
-        let active: Vec<Slot> = self.slots.iter().copied().filter(|s| s.active).collect();
-        let count = active.len();
-        self.max_fingers = self.max_fingers.max(count);
-        if count >= 5 && !self.quit_sent {
-            self.quit_sent = true;
-            out.push(Gesture::Quit);
-        }
-
-        let average_y = (count > 0).then(|| active.iter().map(|s| s.y).sum::<i32>() / count as i32);
-        if let (Some(previous), Some(current)) = (self.frame_y, average_y) {
-            let raw_delta = previous - current;
-            self.total_motion += raw_delta.abs();
-            if count == 2 {
-                let pixels = raw_delta * SCREEN_H / TOUCH_MAX_Y;
-                if pixels != 0 {
-                    out.push(Gesture::Scroll(pixels));
-                }
-            }
-        }
-        self.frame_y = average_y;
-
-        if count == 0 && self.max_fingers > 0 {
-            if self.total_motion < TAP_SLOP {
-                match self.max_fingers {
-                    2 => out.push(Gesture::Undo),
-                    3 => out.push(Gesture::Redo),
-                    _ => {}
-                }
-            } else if self.max_fingers == 1 {
-                // Released slots retain their coordinates.
-                if let Some(slot) = self
-                    .slots
-                    .iter()
-                    .max_by_key(|slot| (slot.start_y - slot.y).abs())
-                {
-                    let delta = slot.start_y - slot.y;
-                    if delta.abs() >= TAP_SLOP {
-                        out.push(Gesture::Page(delta.signum()));
-                    }
-                }
-            }
-            self.max_fingers = 0;
-            self.frame_y = None;
-            self.total_motion = 0;
-            self.quit_sent = false;
-        }
+        quit
     }
 }
 
-impl Drop for TouchDevice {
-    fn drop(&mut self) {
-        unsafe {
-            libc::ioctl(self.fd, EVIOCGRAB, 0i32);
-            libc::close(self.fd);
+struct TouchState {
+    active_slots: Vec<bool>,
+    slot_minimum: i32,
+    current_slot: Option<usize>,
+    quit_sent: bool,
+}
+
+impl TouchState {
+    fn new(slot_axis: AxisInfo) -> io::Result<Self> {
+        let slot_count = slot_axis.span() + 1;
+        if slot_count <= 0 || slot_count > MAX_TOUCH_SLOTS as i64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "unsupported touch slot range {}..{}",
+                    slot_axis.minimum, slot_axis.maximum
+                ),
+            ));
         }
+        let current_slot = i64::from(slot_axis.value) - i64::from(slot_axis.minimum);
+        let current_slot = usize::try_from(current_slot)
+            .ok()
+            .filter(|&index| index < slot_count as usize);
+        Ok(Self {
+            active_slots: vec![false; slot_count as usize],
+            slot_minimum: slot_axis.minimum,
+            current_slot,
+            quit_sent: false,
+        })
+    }
+
+    fn handle(&mut self, event: InputEvent) -> bool {
+        match (event.event_type, event.code) {
+            (EV_ABS, ABS_MT_SLOT) => {
+                let index = i64::from(event.value) - i64::from(self.slot_minimum);
+                self.current_slot = usize::try_from(index)
+                    .ok()
+                    .filter(|&index| index < self.active_slots.len());
+            }
+            (EV_ABS, ABS_MT_TRACKING_ID) => {
+                if let Some(slot) = self
+                    .current_slot
+                    .and_then(|index| self.active_slots.get_mut(index))
+                {
+                    *slot = event.value != -1;
+                }
+            }
+            (EV_SYN, SYN_REPORT) => return self.finish_frame(),
+            _ => {}
+        }
+        false
+    }
+
+    fn finish_frame(&mut self) -> bool {
+        let active = self.active_slots.iter().filter(|&&active| active).count();
+        if active == 0 {
+            self.quit_sent = false;
+        } else if active >= 5 && !self.quit_sent {
+            self.quit_sent = true;
+            return true;
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn axis(minimum: i32, maximum: i32, value: i32) -> AxisInfo {
+        AxisInfo {
+            value,
+            minimum,
+            maximum,
+        }
+    }
+
+    fn select(state: &mut TouchState, slot: i32) {
+        state.handle(InputEvent::new(EV_ABS, ABS_MT_SLOT, slot));
+    }
+
+    fn track(state: &mut TouchState, tracking_id: i32) {
+        state.handle(InputEvent::new(EV_ABS, ABS_MT_TRACKING_ID, tracking_id));
+    }
+
+    fn report(state: &mut TouchState) -> bool {
+        state.handle(InputEvent::new(EV_SYN, SYN_REPORT, 0))
+    }
+
+    #[test]
+    fn tracks_all_rm2_slots_for_five_finger_exit() {
+        let mut state = TouchState::new(axis(0, 31, 0)).unwrap();
+        for slot in 0..5 {
+            select(&mut state, slot);
+            track(&mut state, 100 + slot);
+        }
+        assert!(report(&mut state));
+        assert!(!report(&mut state), "held fingers must emit quit only once");
+    }
+
+    #[test]
+    fn quit_latch_resets_after_all_fingers_leave() {
+        let mut state = TouchState::new(axis(0, 7, 0)).unwrap();
+        for slot in 0..5 {
+            select(&mut state, slot);
+            track(&mut state, slot);
+        }
+        assert!(report(&mut state));
+        for slot in 0..5 {
+            select(&mut state, slot);
+            track(&mut state, -1);
+        }
+        assert!(!report(&mut state));
+        for slot in 0..5 {
+            select(&mut state, slot);
+            track(&mut state, slot + 10);
+        }
+        assert!(report(&mut state));
+    }
+
+    #[test]
+    fn uses_kernel_current_slot_before_first_slot_event() {
+        let mut state = TouchState::new(axis(3, 10, 5)).unwrap();
+        track(&mut state, 99);
+        assert!(state.active_slots[2]);
+    }
+
+    #[test]
+    fn rejects_unbounded_slot_ranges() {
+        assert!(TouchState::new(axis(0, MAX_TOUCH_SLOTS as i32, 0)).is_err());
     }
 }

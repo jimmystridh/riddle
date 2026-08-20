@@ -1,19 +1,30 @@
 #!/bin/sh
-# AppLoad entry point for takeover mode. AppLoad runs this inside xochitl's
-# world, which is about to be stopped — so detach the real launch into a
-# transient systemd unit (PID-1-owned, survives xochitl) and exit immediately.
+# AppLoad entry point for takeover mode. A standalone AppLoad launch starts
+# inside xochitl's world, so detach it into a PID-1-owned transient unit before
+# the native supervisor stops xochitl. Remagic sessions stay in the foreground.
 #
 # Works wherever the bundle is installed: we resolve our own directory rather
 # than hardcoding a path, so dropping this folder into AppLoad just works.
-HERE=$(cd "$(dirname "$0")" && pwd)
+HERE=$(CDPATH='' cd -P "$(dirname "$0")" 2>/dev/null && pwd)
+if [ -z "$HERE" ]; then
+    echo "appload-launch: cannot resolve the bundle directory" >&2
+    exit 127
+fi
+
+# Remagic Home already owns xochitl's lifecycle and waits for the application.
+# Do not detach or create a second panel owner inside that session.
+if [ -n "${REMAGIC_SESSION:-}" ]; then
+    exec "$HERE/riddle-takeover.sh"
+fi
+
 systemctl is-active --quiet riddle-takeover && exit 0
-# ExecStopPost is the safety net the in-script trap can't be: it runs even if
-# riddle is SIGKILLed or OOM-killed, so the tablet never stays UI-less.
-# (`systemctl start` on an already-running xochitl is a no-op; the leading
-# "-" ignores failures.) Fall back to a plain launch if the property is
-# rejected by an older systemd.
-systemd-run --unit=riddle-takeover --collect \
-    --property="ExecStopPost=-/bin/systemctl start xochitl" \
-    /bin/bash "$HERE/riddle-takeover.sh" \
-  || systemd-run --unit=riddle-takeover --collect /bin/bash "$HERE/riddle-takeover.sh"
-exit 0
+
+# The native supervisor is the only standalone panel owner. KillMode=mixed
+# gives it the first TERM so it can stop the app group and restore the recorded
+# xochitl state. An uncatchable supervisor failure deliberately leaves durable
+# recovery state; panel-recover.sh validates that state before changing xochitl.
+systemctl reset-failed riddle-takeover >/dev/null 2>&1 || :
+exec systemd-run --unit=riddle-takeover --collect \
+    --property="KillMode=mixed" \
+    --property="TimeoutStopSec=20s" \
+    "$HERE/riddle-takeover.sh"

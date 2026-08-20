@@ -7,10 +7,10 @@
 use std::io;
 use std::os::fd::RawFd;
 
+use crate::pen::{PenSample, Tool, MAX_PRESSURE};
+
 pub const MESSAGE_INITIALIZE: u8 = 0;
 pub const MESSAGE_UPDATE: u8 = 1;
-#[allow(dead_code)]
-pub const MESSAGE_CUSTOM_INITIALIZE: u8 = 2;
 pub const MESSAGE_TERMINATE: u8 = 3;
 pub const MESSAGE_USERINPUT: u8 = 4;
 pub const MESSAGE_SET_REFRESH_MODE: u8 = 5;
@@ -22,46 +22,28 @@ pub const UPDATE_PARTIAL: i32 = 1;
 /// FBFMT_RMPP_RGB565: native 1620x2160, 2 bytes/pixel, stride = 3240.
 pub const FBFMT_RMPP_RGB565: u8 = 3;
 
-#[allow(dead_code)]
 pub const REFRESH_MODE_UFAST: i32 = 0;
-pub const REFRESH_MODE_FAST: i32 = 1;
 
 // Input event types (server -> client).
-pub const INPUT_TOUCH_PRESS: i32 = 0x10;
-pub const INPUT_TOUCH_RELEASE: i32 = 0x11;
-pub const INPUT_TOUCH_UPDATE: i32 = 0x12;
 pub const INPUT_PEN_PRESS: i32 = 0x20;
 pub const INPUT_PEN_RELEASE: i32 = 0x21;
-#[allow(dead_code)]
 pub const INPUT_PEN_UPDATE: i32 = 0x22;
-pub const INPUT_VKB_PRESS: i32 = 0x40;
-#[allow(dead_code)]
-pub const INPUT_VKB_RELEASE: i32 = 0x41;
 
 const SOCKET_PATH: &str = "/tmp/qtfb.sock";
 
 #[derive(Debug, Clone, Copy)]
-pub struct InputEvent {
-    pub input_type: i32,
-    pub dev_id: i32,
-    pub x: i32,
-    pub y: i32,
-    #[allow(dead_code)]
-    pub d: i32,
+struct InputEvent {
+    input_type: i32,
+    x: i32,
+    y: i32,
+    d: i32,
 }
 
 pub struct QtfbClient {
     fd: RawFd,
     shm: *mut u8,
     shm_len: usize,
-    pub width: usize,
-    pub height: usize,
-    /// bytes per pixel
-    pub bpp: usize,
 }
-
-// The raw pointer is to a MAP_SHARED region; we are the only writer thread.
-unsafe impl Send for QtfbClient {}
 
 impl QtfbClient {
     /// Connect and initialize with the default resolution of `format`.
@@ -75,6 +57,14 @@ impl QtfbClient {
         let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
+        }
+        let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if fd_flags < 0
+            || unsafe { libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) } < 0
+        {
+            let error = io::Error::last_os_error();
+            unsafe { libc::close(fd) };
+            return Err(error);
         }
 
         let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
@@ -100,7 +90,10 @@ impl QtfbClient {
         msg[0] = MESSAGE_INITIALIZE;
         msg[4..8].copy_from_slice(&key.to_le_bytes());
         msg[8] = format;
-        send_all(fd, &msg)?;
+        if let Err(error) = send_all(fd, &msg) {
+            unsafe { libc::close(fd) };
+            return Err(error);
+        }
 
         // Init reply: shmKey i32 @8, shmSize u64 @16. Server closing without
         // replying (recv == 0) means init was rejected.
@@ -114,10 +107,34 @@ impl QtfbClient {
             ));
         }
         let shm_key = i32::from_le_bytes(reply[8..12].try_into().unwrap());
-        let shm_size = u64::from_le_bytes(reply[16..24].try_into().unwrap()) as usize;
+        let shm_size = u64::from_le_bytes(reply[16..24].try_into().unwrap());
+        let minimum_size = width
+            .checked_mul(height)
+            .and_then(|pixels| pixels.checked_mul(bpp))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "framebuffer size overflow"));
+        let minimum_size = match minimum_size {
+            Ok(size) => size,
+            Err(error) => {
+                unsafe { libc::close(fd) };
+                return Err(error);
+            }
+        };
+        if shm_size < minimum_size as u64 || shm_size > isize::MAX as u64 {
+            unsafe { libc::close(fd) };
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid shm size: {shm_size} (minimum {minimum_size})"),
+            ));
+        }
+        let shm_size = shm_size as usize;
 
         let shm_path = format!("/dev/shm/qtfb_{}\0", shm_key);
-        let shm_fd = unsafe { libc::open(shm_path.as_ptr() as *const libc::c_char, libc::O_RDWR) };
+        let shm_fd = unsafe {
+            libc::open(
+                shm_path.as_ptr() as *const libc::c_char,
+                libc::O_RDWR | libc::O_CLOEXEC,
+            )
+        };
         if shm_fd < 0 {
             let e = io::Error::last_os_error();
             unsafe { libc::close(fd) };
@@ -140,32 +157,22 @@ impl QtfbClient {
             return Err(e);
         }
 
-        if shm_size < width * height * bpp {
-            unsafe { libc::close(fd) };
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("shm too small: {} < {}", shm_size, width * height * bpp),
-            ));
-        }
-
         // Non-blocking: the event loop drains input events opportunistically.
-        unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFL);
-            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            let error = io::Error::last_os_error();
+            unsafe {
+                libc::munmap(ptr, shm_size);
+                libc::close(fd);
+            }
+            return Err(error);
         }
 
         Ok(Self {
             fd,
             shm: ptr as *mut u8,
             shm_len: shm_size,
-            width,
-            height,
-            bpp,
         })
-    }
-
-    pub fn raw_fd(&self) -> RawFd {
-        self.fd
     }
 
     pub fn framebuffer(&mut self) -> &mut [u8] {
@@ -217,7 +224,7 @@ impl QtfbClient {
 
     /// Drain pending server messages. Returns input events, or Err on
     /// disconnect (window closed -> we must exit).
-    pub fn drain_events(&self) -> io::Result<Vec<InputEvent>> {
+    fn drain_events(&self) -> io::Result<Vec<InputEvent>> {
         let mut out = Vec::new();
         loop {
             let mut buf = [0u8; 32];
@@ -241,13 +248,20 @@ impl QtfbClient {
             if buf[0] == MESSAGE_USERINPUT && n >= 28 {
                 out.push(InputEvent {
                     input_type: i32::from_le_bytes(buf[8..12].try_into().unwrap()),
-                    dev_id: i32::from_le_bytes(buf[12..16].try_into().unwrap()),
                     x: i32::from_le_bytes(buf[16..20].try_into().unwrap()),
                     y: i32::from_le_bytes(buf[20..24].try_into().unwrap()),
                     d: i32::from_le_bytes(buf[24..28].try_into().unwrap()),
                 });
             }
         }
+    }
+
+    pub fn drain_pen_samples(&self) -> io::Result<Vec<PenSample>> {
+        Ok(self
+            .drain_events()?
+            .into_iter()
+            .filter_map(pen_sample)
+            .collect())
     }
 }
 
@@ -258,6 +272,26 @@ impl Drop for QtfbClient {
             libc::munmap(self.shm as *mut libc::c_void, self.shm_len);
             libc::close(self.fd);
         }
+    }
+}
+
+fn pen_sample(event: InputEvent) -> Option<PenSample> {
+    match event.input_type {
+        INPUT_PEN_PRESS | INPUT_PEN_UPDATE => Some(PenSample {
+            x: event.x,
+            y: event.y,
+            pressure: event.d.clamp(0, 100) * MAX_PRESSURE / 100,
+            tool: Tool::Pen,
+            touching: true,
+        }),
+        INPUT_PEN_RELEASE => Some(PenSample {
+            x: event.x,
+            y: event.y,
+            pressure: 0,
+            tool: Tool::Pen,
+            touching: false,
+        }),
+        _ => None,
     }
 }
 
@@ -281,5 +315,46 @@ fn send_all(fd: RawFd, buf: &[u8]) -> io::Result<()> {
             return Err(e);
         }
         return Err(io::Error::new(io::ErrorKind::WriteZero, "short send"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_qtfb_pen_events() {
+        let press = pen_sample(InputEvent {
+            input_type: INPUT_PEN_PRESS,
+            x: 123,
+            y: 456,
+            d: 50,
+        })
+        .unwrap();
+        assert_eq!((press.x, press.y), (123, 456));
+        assert_eq!(press.pressure, MAX_PRESSURE / 2);
+        assert_eq!(press.tool, Tool::Pen);
+        assert!(press.touching);
+
+        let release = pen_sample(InputEvent {
+            input_type: INPUT_PEN_RELEASE,
+            x: 123,
+            y: 456,
+            d: 50,
+        })
+        .unwrap();
+        assert_eq!(release.pressure, 0);
+        assert!(!release.touching);
+    }
+
+    #[test]
+    fn ignores_non_pen_qtfb_events() {
+        assert!(pen_sample(InputEvent {
+            input_type: 0x10,
+            x: 0,
+            y: 0,
+            d: 0,
+        })
+        .is_none());
     }
 }
