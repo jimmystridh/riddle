@@ -1,27 +1,25 @@
 //! Drawing surface abstraction: same drawing code renders into either the
-//! qtfb RGB565 shared memory (in-xochitl backend) or the vendor engine's
-//! RGB32 aux framebuffer (takeover backend). Colors are RGB565 u16 at the
-//! API; the surface converts on write.
+//! qtfb RGB565 shared memory (in-xochitl backend) or Quill's discovered
+//! RGB565/RGB32 vendor framebuffer (takeover backend). Colors are RGB565 u16
+//! at the API; the surface converts on write.
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PixFmt {
-    /// 2 bytes/px, little-endian RGB565 (qtfb FBFMT_RMPP_RGB565).
+    /// 2 bytes/px, little-endian RGB565.
     Rgb565,
     /// 4 bytes/px, QImage Format_RGB32: bytes B,G,R,0xFF.
+    #[cfg(any(feature = "takeover", test))]
     Rgb32,
 }
 
 pub struct Surface {
     ptr: *mut u8,
     len: usize,
-    pub w: usize,
-    pub h: usize,
-    pub stride: usize,
-    pub fmt: PixFmt,
+    w: usize,
+    h: usize,
+    stride: usize,
+    fmt: PixFmt,
 }
-
-// Single-threaded writer over a long-lived mapping.
-unsafe impl Send for Surface {}
 
 pub const WHITE: u16 = 0xFFFF;
 pub const BLACK: u16 = 0x0000;
@@ -29,6 +27,7 @@ pub const BLACK: u16 = 0x0000;
 pub const FADED: u16 = 0x7BCF;
 
 #[inline]
+#[cfg(any(feature = "takeover", test))]
 fn expand565(c: u16) -> (u8, u8, u8) {
     let r = ((c >> 11) & 0x1f) as u32;
     let g = ((c >> 5) & 0x3f) as u32;
@@ -41,7 +40,21 @@ fn expand565(c: u16) -> (u8, u8, u8) {
 }
 
 impl Surface {
-    pub fn new(ptr: *mut u8, len: usize, w: usize, h: usize, stride: usize, fmt: PixFmt) -> Self {
+    /// Build a drawing view over externally owned pixel storage.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must remain valid for reads and exclusive writes of `len` bytes
+    /// for the lifetime of this value. `len` must not exceed `isize::MAX`, must
+    /// cover `stride * h`, and each row must hold at least `w` pixels in `fmt`.
+    pub unsafe fn from_raw_parts(
+        ptr: *mut u8,
+        len: usize,
+        w: usize,
+        h: usize,
+        stride: usize,
+        fmt: PixFmt,
+    ) -> Self {
         Self {
             ptr,
             len,
@@ -50,6 +63,27 @@ impl Surface {
             stride,
             fmt,
         }
+    }
+
+    pub fn screen(&self) -> crate::fb::Screen {
+        crate::fb::Screen::new(self.w, self.h)
+    }
+
+    pub fn width(&self) -> usize {
+        self.w
+    }
+
+    pub fn height(&self) -> usize {
+        self.h
+    }
+
+    pub fn stride(&self) -> usize {
+        self.stride
+    }
+
+    #[cfg(test)]
+    pub fn format(&self) -> PixFmt {
+        self.fmt
     }
 
     #[inline]
@@ -75,6 +109,7 @@ impl Surface {
                 b[i] = (c & 0xff) as u8;
                 b[i + 1] = (c >> 8) as u8;
             }
+            #[cfg(any(feature = "takeover", test))]
             PixFmt::Rgb32 => {
                 let (r, g, bl) = expand565(c);
                 let i = y as usize * stride + x as usize * 4;
@@ -100,6 +135,7 @@ impl Surface {
                 let px = (b[i] as u16) | ((b[i + 1] as u16) << 8);
                 (((px >> 5) & 0x3f) as u32 * 255 / 63) as u8
             }
+            #[cfg(any(feature = "takeover", test))]
             PixFmt::Rgb32 => {
                 let i = y as usize * self.stride + x as usize * 4;
                 // Green approximates luma well enough for mono ink.
@@ -118,37 +154,11 @@ impl Surface {
         }
     }
 
-    /// Invert the RGB of a rect (cursor/pressed-key feedback).
-    pub fn invert_rect(&mut self, x: usize, y: usize, w: usize, h: usize) {
-        let x1 = (x + w).min(self.w);
-        let y1 = (y + h).min(self.h);
-        let (stride, fmt) = (self.stride, self.fmt);
-        let buf = self.buf();
-        for row in y..y1 {
-            match fmt {
-                PixFmt::Rgb565 => {
-                    let s = row * stride + x * 2;
-                    let e = row * stride + x1 * 2;
-                    for b in &mut buf[s..e] {
-                        *b = !*b;
-                    }
-                }
-                PixFmt::Rgb32 => {
-                    for col in x..x1 {
-                        let i = row * stride + col * 4;
-                        buf[i] = !buf[i];
-                        buf[i + 1] = !buf[i + 1];
-                        buf[i + 2] = !buf[i + 2];
-                    }
-                }
-            }
-        }
-    }
-
     #[inline]
     fn bpp(&self) -> usize {
         match self.fmt {
             PixFmt::Rgb565 => 2,
+            #[cfg(any(feature = "takeover", test))]
             PixFmt::Rgb32 => 4,
         }
     }
@@ -197,5 +207,28 @@ impl Surface {
             let y = y0 + (y1 - y0) * i / steps;
             self.stamp(x, y, r, c);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_view_exposes_read_only_layout_and_honors_stride() {
+        let mut pixels = vec![0xFF; 24];
+        let mut surface = unsafe {
+            Surface::from_raw_parts(pixels.as_mut_ptr(), pixels.len(), 2, 2, 12, PixFmt::Rgb32)
+        };
+
+        assert_eq!(surface.screen(), crate::fb::Screen::new(2, 2));
+        assert_eq!(surface.width(), 2);
+        assert_eq!(surface.height(), 2);
+        assert_eq!(surface.stride(), 12);
+        assert_eq!(surface.format(), PixFmt::Rgb32);
+
+        surface.put_px(1, 1, BLACK);
+        assert_eq!(&pixels[16..20], &[0, 0, 0, 0xFF]);
+        assert_eq!(&pixels[20..24], &[0xFF; 4]);
     }
 }

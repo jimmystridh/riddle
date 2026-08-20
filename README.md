@@ -1,4 +1,4 @@
-# riddle — the diary of Tom Riddle, for the reMarkable Paper Pro
+# riddle — the diary of Tom Riddle, for reMarkable 2 and Paper Pro
 
 Write on the page with your pen. After a pause, the diary **drinks your ink** —
 your words fade into the paper — the page thinks for a moment, and an answer
@@ -10,16 +10,22 @@ _This is the diary from [the demo](https://x.com/MaximeRivest)._
 
 ### 🪄 New to this? Start here
 
-You need a **reMarkable Paper Pro** in developer mode with a launcher installed.
-If that sounds like a lot, it isn't — **[remagic](https://github.com/maximerivest/remagic)**
-walks you through turning on developer mode and sets up everything with one
-command. Come back here, drop riddle in, and start writing to Tom.
+The released bundle targets a **reMarkable Paper Pro** in developer mode with a
+launcher installed. If that sounds like a lot, it isn't —
+**[remagic](https://github.com/maximerivest/remagic)** walks you through turning
+on developer mode and sets up everything with one command. Come back here, drop
+riddle in, and start writing to Tom.
+
+Source builds also support the **reMarkable 2** through Quill's ARMv7 takeover
+backend. That support is currently in the local Quill work described under
+[Building](#building), not in Riddle's published bundle. The windowed qtfb
+backend remains Paper Pro-only.
 
 Already have xovi + AppLoad? Install from the [remagic](https://github.com/maximerivest/remagic)
 catalog, [grab the prebuilt bundle](#install-the-prebuilt-bundle), or
 [build from source](#building).
 
-### Install with remagic (easiest)
+### Install with remagic (Paper Pro, easiest)
 
 ```sh
 remagic install riddle     # checksum-verified download → AppLoad
@@ -29,7 +35,7 @@ remagic config riddle      # settings form in your browser (+ QR for phone)
 Then in **AppLoad**: tap **Reload**, then **The Diary**. Write, and rest your
 pen. (Or install it from the **Store** app right on the tablet.)
 
-### Install the prebuilt bundle
+### Install the prebuilt bundle (Paper Pro)
 
 1. Grab `riddle-<version>.zip` from the [latest release](https://github.com/MaximeRivest/riddle/releases/latest)
    and unzip it into a folder: `unzip riddle-*.zip -d riddle`
@@ -40,13 +46,16 @@ pen. (Or install it from the **Store** app right on the tablet.)
 
 > ⚠️ **This modifies your device.** The prebuilt bundle and the catalog build
 > run in **takeover mode**: tapping The Diary stops the whole reMarkable UI
-> and takes the screen. Leave with a **5-finger tap** — xochitl restarts
-> automatically. It runs as root and drives the e-ink engine directly. It has
-> only been tested on a **reMarkable Paper Pro** (ferrari, aarch64,
-> OS 3.26–3.27). It may not work on other models or OS versions, and you use
-> it entirely at your own risk. Not affiliated with reMarkable AS. Keep SSH
-> access working before you install anything — if anything ever wedges:
-> `ssh root@10.11.99.1 'systemctl start xochitl'`.
+> and takes the screen. Leave with a **5-finger tap** — the panel supervisor
+> restores xochitl. It runs as root and drives the e-ink engine directly. It is
+> released and tested for the **reMarkable Paper Pro** (ferrari, AArch64,
+> OS 3.26–3.27). The source-built RM2 path uses a Quill backend verified on a
+> reMarkable 2 running OS 3.27.3.0, but the complete Riddle app has not yet had
+> the same on-device verification. Other models and OS versions may not work,
+> and you use it entirely at your own risk. Not affiliated with reMarkable AS.
+> Keep SSH access working before you install anything, and read
+> [Takeover lifecycle and recovery](#takeover-lifecycle-and-recovery) before
+> testing a source build.
 
 ## How it works
 
@@ -58,8 +67,8 @@ pen. (Or install it from the **Store** app right on the tablet.)
    │                                          streams reply sentence-by-sentence)
    ▼ strokes (Dancing Script → skeletonized to single-pixel pen paths)
  display backend
-   ├── qtfb        — windowed, inside xochitl (build-from-source flavour)
-   └── quill       — full takeover: xochitl stopped, vendor e-ink engine
+   ├── qtfb        — Paper Pro windowed mode, inside xochitl
+   └── quill       — RM2/Paper Pro full takeover: xochitl stopped, vendor engine
                      driven directly for instant ink (lowest latency there
                      is; what the prebuilt bundle runs)
 ```
@@ -67,12 +76,14 @@ pen. (Or install it from the **Store** app right on the tablet.)
 - **This repository** — the app (Rust). Pen input, ink surface, handwriting
   synthesis (rasterize → Zhang-Suen thinning → stroke tracing → animated
   replay), the oracle process manager, and both display backends.
-- **[Quill](https://github.com/MaximeRivest/quill)** — the sibling takeover display host (C/C++). A
+- **[Quill](https://github.com/MaximeRivest/quill)** — the sibling takeover
+  display host (C/C++). A
   clean-room, MIT-licensed adapter over the vendor `libqsgepaper.so` waveform
-  engine, exposed as a small C ABI (`quill_init` / `quill_buffer` / `quill_swap`)
-  that riddle links against with `--features takeover`. Also carries a small
-  family of demos (`scribble`, a pen-to-glass latency test, plus map, image,
-  and GIF renderers).
+  engine, exposed as a small C ABI (`quill_init` / `quill_get_surface` /
+  `quill_swap`) that riddle links against with `--features takeover`. The RM2
+  work is only in the local sibling checkout for now; keep that checkout next
+  to Riddle or set `QUILL_DIR`. Quill also carries a small family of demos
+  (`scribble`, a pen-to-glass latency test, plus map, image, and GIF renderers).
 
 ## Gestures
 
@@ -151,7 +162,7 @@ Verify your setup before launching the diary:
 riddle --oracle-test path/to/handwriting.png   # prints the streamed reply
 ```
 
-Measured ~0.9–1.1 s to first ink on-device. The HTTPS is built into riddle
+Measured ~0.9–1.1 s to first ink on a Paper Pro. The HTTPS is built into riddle
 (pure-Rust, no extra libraries).
 
 ### Option B — pi (the power path)
@@ -177,9 +188,26 @@ journal (`journalctl -u riddle-takeover`).
 
 ## Building
 
-Cross-compiled from x86_64. Two flavours:
+Takeover builds are cross-compiled on Linux with the official SDK matching the
+tablet. Riddle and the RM2-capable local Quill checkout must be siblings by
+default:
 
-### Windowed (AppLoad/qtfb) — build from source
+```text
+3rd/
+├── quill/
+└── riddle/
+```
+
+Set `QUILL_DIR=/absolute/path/to/quill` if they are elsewhere. The two takeover
+targets are different executable architectures and their bundles are not
+interchangeable:
+
+| Build target | Tablet | Rust target | Default SDK |
+|---|---|---|---|
+| `ferrari` | reMarkable Paper Pro | `aarch64-unknown-linux-gnu` | `~/rm-sdk-3.26` |
+| `rm2` | reMarkable 2 | `armv7-unknown-linux-gnueabihf` | `~/rm-sdk-3.27-rm2` |
+
+### Windowed (AppLoad/qtfb) — Paper Pro only
 
 The bundles above are the takeover flavour; the windowed flavour must be
 built. Requires [xovi + AppLoad](https://github.com/asivery/rm-appload) on
@@ -198,28 +226,79 @@ only hands riddle a window, via `QTFB_KEY`, when `qtfb` is true).
 
 ### Takeover (instant ink) — the one from the demo
 
-Requires the reMarkable SDK toolchain (`~/rm-sdk-3.26`) because the linked
-vendor Qt libs need its glibc, **and** `libqsgepaper.so` pulled from *your own
-device* (it is proprietary and not distributed here):
+Install the Rust targets once, then select the tablet explicitly. Each command
+rebuilds the local Quill checkout for the same architecture before linking
+Riddle, preventing an ARMv7 `libquill.so` from being reused in an AArch64 build
+or vice versa.
 
 ```sh
-# Keep the quill and riddle repositories beside each other.
-cd quill && ./build.sh              # pulls libqsgepaper.so from the device over
-                                    # ssh, builds libquill.so + the demos
-cd ../riddle && ./build-takeover.sh
-./scripts/make-bundle.sh            # stages the AppLoad bundle in dist/riddle/
+rustup target add aarch64-unknown-linux-gnu armv7-unknown-linux-gnueabihf
+
+# reMarkable Paper Pro
+./build-takeover.sh ferrari
+./scripts/make-bundle.sh ferrari    # dist/ferrari/riddle/
+
+# reMarkable 2
+./build-takeover.sh rm2
+./scripts/make-bundle.sh rm2        # dist/rm2/riddle/
 ```
 
-The staged `dist/riddle/` is self-contained (binary, `libquill.so`, launch
-scripts, manifest) — copy it to
+Override the SDK location with `RIDDLE_SDK=/opt/path/to/sdk`; it is forwarded to
+Quill as `QUILL_SDK`. Current official SDKs provide their target's
+`libqsgepaper.so` for linking. Older SDKs need a private matching copy under
+`quill/vendor/`; that proprietary library must never be committed or bundled.
+At runtime it comes from the tablet's `/usr/lib/plugins/scenegraph` directory.
+
+The staged target directory contains Riddle, the matching `libquill.so` and
+native `panel-supervisor`, Quill's takeover/recovery entrypoints, the Riddle
+launch scripts, and the manifest. Copy that directory to
 `/home/root/xovi/exthome/appload/riddle/`, or publish it to the catalog with
-`remagic publish dist/riddle`. Launching via AppLoad (`appload-launch.sh`)
-detaches into a transient systemd unit, stops xochitl, runs the diary, and
-**always restores xochitl on exit** — leave with a 5-finger tap or SIGTERM
-(`systemctl stop riddle-takeover`); the power button sleeps and wakes the
-diary without leaving it. The unit's stop hook restarts xochitl even if
-riddle dies uncleanly. If anything wedges:
-`ssh root@10.11.99.1 'systemctl start xochitl'`.
+the target-specific path printed by `make-bundle.sh`.
+
+### Takeover lifecycle and recovery
+
+For a standalone AppLoad launch, `appload-launch.sh` detaches into the transient
+`riddle-takeover` systemd unit. That unit runs Quill's native
+`panel-supervisor`, which atomically records xochitl's original state, any
+wakelock obligation, and Riddle's process group before launching the app. It
+clears both known vendor lock files, supervises the whole app group, and restores
+only the state it recorded. A normal exit, a 5-finger tap, SIGTERM, or an app
+crash therefore goes through the same restoration path. Stop a running session
+with:
+
+```sh
+ssh root@10.11.99.1 'systemctl stop riddle-takeover'
+```
+
+The power-button suspend path temporarily releases only the supervisor's named
+wakelock, then re-acquires it before restoring the page. The supervisor also
+re-acquires that lock before cleanup or explicit recovery, including after an
+uncatchable app failure.
+
+There is deliberately no outer `ExecStopPost` that blindly starts xochitl. If
+the supervisor itself is killed uncatchably or restoration cannot be proven, it
+keeps `/tmp/quill-panel-session.lock`, and later launches refuse to touch the
+display. Once the transient unit and recorded app group are no longer running,
+request the supervisor's validated recovery from the installed bundle:
+
+```sh
+ssh root@10.11.99.1 \
+  '/home/root/xovi/exthome/appload/riddle/panel-recover.sh'
+```
+
+Recovery is a no-op when no record exists. It refuses corrupt or ambiguous
+state and refuses while the recorded app group is alive; it restarts xochitl
+only when the record says this session originally stopped it. Do not delete the
+record or start xochitl behind a live supervisor.
+
+When `REMAGIC_SESSION` is set, Remagic Home already owns the panel lifecycle.
+Riddle runs directly in that session instead of creating a systemd unit or a
+second Quill supervisor, so the host remains responsible for restoration.
+
+The AppLoad/remagic install flow above is only verified on Paper Pro. On RM2,
+keep SSH access available and treat the source-built takeover bundle as an
+early hardware port until Riddle's pen corners, exit gesture, suspend/resume,
+and cleanup flow have been exercised on glass.
 
 ## What leaves the device
 

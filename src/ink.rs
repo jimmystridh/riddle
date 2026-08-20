@@ -1,7 +1,7 @@
 //! User ink: capture pen strokes, render them, dissolve them, rasterize them
 //! for the oracle.
 
-use crate::fb::BBox;
+use crate::fb::{BBox, Screen};
 use crate::surface::{Surface, BLACK, WHITE};
 
 pub struct Ink {
@@ -13,8 +13,13 @@ pub struct Ink {
 }
 
 impl Ink {
-    pub fn new() -> Self {
-        Self { strokes: Vec::new(), current: Vec::new(), last_erase: None, bbox: BBox::empty() }
+    pub fn new(screen: Screen) -> Self {
+        Self {
+            strokes: Vec::new(),
+            current: Vec::new(),
+            last_erase: None,
+            bbox: BBox::empty(screen),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -30,13 +35,13 @@ impl Ink {
         self.strokes.clear();
         self.current.clear();
         self.last_erase = None;
-        self.bbox = BBox::empty();
+        self.bbox.clear();
     }
 
     /// Pen touched down or moved while down, with brush radius already
     /// resolved by the caller. Returns the dirty rect of what was drawn.
     pub fn pen_point(&mut self, surf: &mut Surface, x: i32, y: i32, r: i32) -> BBox {
-        let mut dirty = BBox::empty();
+        let mut dirty = BBox::empty(self.bbox.screen());
         if let Some(&(px, py, pr)) = self.current.last() {
             surf.brush_line(px, py, x, y, r.min(pr + 1), BLACK);
             dirty.add(px, py, pr + 2);
@@ -54,7 +59,7 @@ impl Ink {
     /// this, erased ink would still be remembered and re-conjured, and an
     /// erased "?" would still summon the guide.
     pub fn erase_point(&mut self, surf: &mut Surface, x: i32, y: i32, r: i32) -> BBox {
-        let mut dirty = BBox::empty();
+        let mut dirty = BBox::empty(self.bbox.screen());
         if let Some((px, py)) = self.last_erase {
             surf.brush_line(px, py, x, y, r, WHITE);
             dirty.add(px, py, r + 2);
@@ -89,7 +94,7 @@ impl Ink {
             }
         }
         self.strokes = kept;
-        self.bbox = BBox::empty();
+        self.bbox.clear();
         for stroke in &self.strokes {
             for &(px, py, pr) in stroke {
                 self.bbox.add(px, py, pr + 2);
@@ -115,8 +120,8 @@ impl Ink {
         let (bx, by, bw, bh) = self.bbox.rect();
         let x0 = (bx - 20).max(0) as usize;
         let y0 = (by - 20).max(0) as usize;
-        let x1 = ((bx + bw + 20) as usize).min(surf.w);
-        let y1 = ((by + bh + 20) as usize).min(surf.h);
+        let x1 = ((bx + bw + 20) as usize).min(surf.width());
+        let y1 = ((by + bh + 20) as usize).min(surf.height());
         let f = ((x1 - x0).max(y1 - y0)).div_ceil(800).max(2);
         let (w, h) = ((x1 - x0) / f, (y1 - y0) / f);
 
@@ -126,7 +131,8 @@ impl Ink {
                 let mut acc = 0u32;
                 for sy in 0..f {
                     for sx in 0..f {
-                        acc += surf.luma((x0 + ox * f + sx) as i32, (y0 + oy * f + sy) as i32) as u32;
+                        acc +=
+                            surf.luma((x0 + ox * f + sx) as i32, (y0 + oy * f + sy) as i32) as u32;
                     }
                 }
                 gray[oy * w + ox] = (acc / (f * f) as u32) as u8;
@@ -179,14 +185,15 @@ mod tests {
     fn surf() -> (Vec<u8>, Surface) {
         let mut buf = vec![0xFFu8; 400 * 400 * 4];
         let ptr = buf.as_mut_ptr();
-        let s = Surface::new(ptr, buf.len(), 400, 400, 400 * 4, PixFmt::Rgb32);
+        let s =
+            unsafe { Surface::from_raw_parts(ptr, buf.len(), 400, 400, 400 * 4, PixFmt::Rgb32) };
         (buf, s)
     }
 
     #[test]
     fn erase_forgets_covered_points_and_splits_strokes() {
         let (_buf, mut s) = surf();
-        let mut ink = Ink::new();
+        let mut ink = Ink::new(s.screen());
         // A horizontal stroke across the page.
         for x in (20..=200).step_by(10) {
             ink.pen_point(&mut s, x, 100, 3);
@@ -198,8 +205,15 @@ mod tests {
         // Erase through the middle: the stroke splits, points vanish.
         ink.erase_point(&mut s, 110, 100, 20);
         let after: usize = ink.stroke_list().iter().map(|s| s.len()).sum();
-        assert!(after < before, "erase kept every point ({after} of {before})");
-        assert_eq!(ink.stroke_list().len(), 2, "middle-erase should split the stroke");
+        assert!(
+            after < before,
+            "erase kept every point ({after} of {before})"
+        );
+        assert_eq!(
+            ink.stroke_list().len(),
+            2,
+            "middle-erase should split the stroke"
+        );
         // No surviving point lies under the eraser.
         for st in ink.stroke_list() {
             for &(x, y, _) in st {
@@ -211,7 +225,7 @@ mod tests {
     #[test]
     fn erasing_everything_empties_the_ink() {
         let (_buf, mut s) = surf();
-        let mut ink = Ink::new();
+        let mut ink = Ink::new(s.screen());
         ink.pen_point(&mut s, 100, 100, 3);
         ink.pen_point(&mut s, 104, 100, 3);
         ink.pen_up();
